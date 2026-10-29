@@ -8825,6 +8825,26 @@ static ds4_tensor *dspark_bind_tensor(
     return t;
 }
 
+/* Some published V4.1 DSpark drafters (e.g. kyuz0's) name the Markov head's
+ * two dense tensors "embed"/"head" instead of "markov_w1"/"markov_w2"; same
+ * shapes and usage (row lookup, then matmul to vocab logits), just an alias. */
+static ds4_tensor *dspark_bind_tensor_alias(
+        ds4_dspark_weights *dw,
+        const ds4_model    *m,
+        uint32_t            stage,
+        const char         *suffix,
+        const char         *alt_suffix,
+        bool                required) {
+    ds4_tensor *t = tensor_by_mtp_stage_suffix(m, stage, suffix);
+    if (!t) t = tensor_by_mtp_stage_suffix(m, stage, alt_suffix);
+    if (t) {
+        dw->present_tensors++;
+    } else if (required) {
+        dw->missing_tensors++;
+    }
+    return t;
+}
+
 static void dspark_bind_block(
         ds4_dspark_weights      *dw,
         ds4_layer_weights       *l,
@@ -8915,9 +8935,13 @@ static void dspark_weights_bind_optional(
         sw->hc_head_scale =
             dspark_bind_tensor(dw, m, final_stage, "hc_head_scale.weight", !dw->v41);
         sw->markov_w1 =
-            dspark_bind_tensor(dw, m, final_stage, "markov_head.markov_w1.weight", true);
+            dspark_bind_tensor_alias(dw, m, final_stage,
+                                     "markov_head.markov_w1.weight",
+                                     "markov_head.embed.weight", true);
         sw->markov_w2 =
-            dspark_bind_tensor(dw, m, final_stage, "markov_head.markov_w2.weight", true);
+            dspark_bind_tensor_alias(dw, m, final_stage,
+                                     "markov_head.markov_w2.weight",
+                                     "markov_head.head.weight", true);
         sw->confidence_proj =
             dspark_bind_tensor(dw, m, final_stage, "confidence_head.proj.weight", true);
     }
