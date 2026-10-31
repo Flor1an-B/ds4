@@ -4383,21 +4383,32 @@ static bool ds4_prompt_text_drop_oldest_images(request *r,
     const char *note = DS4_VISION_OMIT_NOTE;
     const size_t note_len = strlen(note);
     buf out = {0};
+    /* The trusted mask is indexed by byte offset into the text, and the note
+     * is longer than the sentinel it replaces: carry the mask along with the
+     * copied spans so it keeps describing the rewritten text. */
+    const unsigned char *mask = r->prompt_trusted;
+    if (mask) buf_track_trusted(&out);
     const char *cursor = r->prompt_text;
     bool ok = true;
     for (size_t i = 0; i < count; i++) {
         const char *marker = strstr(cursor, inputs[i]->marker);
         if (!marker) { ok = false; break; }
-        buf_append(&out, cursor, (size_t)(marker - cursor));
+        buf_append_masked(&out, cursor, (size_t)(marker - cursor),
+                          mask ? mask + (cursor - r->prompt_text) : NULL);
         if (i < dropped) buf_append(&out, note, note_len);
-        else buf_append(&out, marker, strlen(inputs[i]->marker));
+        else buf_append_masked(&out, marker, strlen(inputs[i]->marker),
+                               mask ? mask + (marker - r->prompt_text) : NULL);
         cursor = marker + strlen(inputs[i]->marker);
     }
     if (ok) {
-        buf_append(&out, cursor, strlen(cursor));
-        char *text = buf_take(&out);
+        buf_append_masked(&out, cursor, strlen(cursor),
+                          mask ? mask + (cursor - r->prompt_text) : NULL);
+        unsigned char *new_mask = NULL;
+        char *text = buf_take_masked(&out, mask ? &new_mask : NULL);
         free(r->prompt_text);
+        free(r->prompt_trusted);
         r->prompt_text = text;
+        r->prompt_trusted = new_mask;
     } else {
         buf_free(&out);
     }
@@ -29032,6 +29043,40 @@ static void test_prompt_text_drop_oldest_images(void) {
     free(r.prompt_text);
     r.prompt_text = xstrdup("nothing here");
     TEST_ASSERT(!ds4_prompt_text_drop_oldest_images(&r, one, 1, 1));
+
+    /* The trusted mask must keep describing the rewritten text: the note is
+     * longer than the sentinel it replaces, so a stale mask would shift every
+     * later renderer literal off its bytes (and read past its end). */
+    free(r.prompt_text);
+    r.prompt_text = NULL;
+    buf t3 = {0};
+    buf_track_trusted(&t3);
+    buf_puts_special(&t3, "<｜User｜>");
+    buf_puts(&t3, "pre");
+    buf_puts(&t3, imgs[0].marker);
+    buf_puts_special(&t3, "<｜Assistant｜>");
+    buf_puts(&t3, imgs[1].marker);
+    buf_puts_special(&t3, "<｜User｜>");
+    r.prompt_text = buf_take_masked(&t3, &r.prompt_trusted);
+    const size_t old_len = strlen(r.prompt_text);
+    server_image_input *two[2] = { &imgs[0], &imgs[1] };
+    TEST_ASSERT(ds4_prompt_text_drop_oldest_images(&r, two, 2, 1));
+    const size_t new_len = strlen(r.prompt_text);
+    TEST_ASSERT(new_len > old_len);
+    const char *specials[] = { "<｜Assistant｜>" };
+    const char *at = strstr(r.prompt_text, specials[0]);
+    TEST_ASSERT(at != NULL);
+    for (size_t k = 0; at && k < strlen(specials[0]); k++)
+        TEST_ASSERT(r.prompt_trusted[(at - r.prompt_text) + k] == 1);
+    /* Untrusted text stays untrusted: "pre", the note and the marker. */
+    const char *pre = strstr(r.prompt_text, "pre");
+    TEST_ASSERT(pre && r.prompt_trusted[pre - r.prompt_text] == 0);
+    const char *note = strstr(r.prompt_text, DS4_VISION_OMIT_NOTE);
+    TEST_ASSERT(note && r.prompt_trusted[note - r.prompt_text] == 0);
+    const char *mk = strstr(r.prompt_text, imgs[1].marker);
+    TEST_ASSERT(mk && r.prompt_trusted[mk - r.prompt_text] == 0);
+    /* The trailing literal sits at the very end of the new, longer text. */
+    TEST_ASSERT(r.prompt_trusted[new_len - 1] == 1);
 
     free(r.prompt_text);
     r.prompt_text = NULL;
