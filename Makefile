@@ -258,8 +258,8 @@ tests/test_q8_row_batch: tests/test_q8_row_batch.o $(CORE_OBJS)
 .PHONY: test-q8-row-batch
 test-q8-row-batch: tests/test_q8_row_batch
 	./tests/test_q8_row_batch
-tests/test_metal_slab_residency: tests/test_metal_slab_residency.m ds4_metal.m ds4_gpu.h ds4_image.o $(METAL_SRCS)
-	$(CC) $(OBJCFLAGS) -I. -o $@ $< ds4_image.o $(METAL_LDLIBS)
+tests/test_metal_slab_residency: tests/test_metal_slab_residency.m ds4_metal.m ds4_gpu.h ds4_image.o ds4_qwen4_tq.o $(METAL_SRCS)
+	$(CC) $(OBJCFLAGS) -I. -o $@ $< ds4_image.o ds4_qwen4_tq.o $(METAL_LDLIBS)
 
 .PHONY: test-metal-slab-residency
 test-metal-slab-residency: tests/test_metal_slab_residency
