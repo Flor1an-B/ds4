@@ -5249,10 +5249,16 @@ static void note_client_control_tokens(request *r, const chat_msgs *msgs) {
         { "tool-call-open", "<tool_call>" },
         { "tool-call-close", "</tool_call>" },
         { "tool-response-open", "<tool_response>" },
-        { "tool-response-close", "<&lt;/tool_response>" },
+        { "tool-response-close", "</tool_response>" },
+        { "arg-key-open", "<arg_key>" },
+        { "arg-key-close", "</arg_key>" },
+        { "arg-value-open", "<arg_value>" },
+        { "arg-value-close", "</arg_value>" },
         { "tool-result-open", "<tool_result>" },
         { "tool-result-close", "</tool_result>" },
         { "dsml", "｜DSML｜" },
+        { "bos", "<｜begin▁of▁sentence｜>" },
+        { "eos", "<｜end▁of▁sentence｜>" },
         { "user-role", "<｜User｜>" },
         { "assistant-role", "<｜Assistant｜>" },
         { "system-role", "<｜System｜>" },
@@ -5260,8 +5266,8 @@ static void note_client_control_tokens(request *r, const chat_msgs *msgs) {
         { "glm-assistant", "<|assistant|>" },
         { "glm-system", "<|system|>" },
         { "glm-observation", "<|observation|>" },
-        { "gmask", "<gMASK>" },
-
+        { "gmask", "[gMASK]" },
+        { "sop", "<sop>" },
     };
     size_t counts[sizeof(tokens) / sizeof(tokens[0])];
     for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) counts[i] = 0;
@@ -23205,6 +23211,37 @@ static void test_note_client_control_tokens(void) {
     TEST_ASSERT(before && after && !strcmp(before, after));
     free(r.client_marker_note);
     r.client_marker_note = NULL;
+
+    /* Every spelling the tokenizer would promote must be reported, with the
+     * exact bytes it matches on (not a mangled or look-alike form). */
+    static const struct {
+        const char *name;
+        const char *text;
+    } spelled[] = {
+        { "tool-response-open", "<tool_response>" },
+        { "tool-response-close", "</tool_response>" },
+        { "arg-key-open", "<arg_key>" },
+        { "arg-key-close", "</arg_key>" },
+        { "arg-value-open", "<arg_value>" },
+        { "arg-value-close", "</arg_value>" },
+        { "bos", "<｜begin▁of▁sentence｜>" },
+        { "eos", "<｜end▁of▁sentence｜>" },
+        { "gmask", "[gMASK]" },
+        { "sop", "<sop>" },
+    };
+    for (size_t i = 0; i < sizeof(spelled) / sizeof(spelled[0]); i++) {
+        chat_msgs one = {0};
+        chat_msg_push_text(&one, "tool", spelled[i].text, NULL);
+        note_client_control_tokens(&r, &one);
+        TEST_ASSERT(r.client_marker_note != NULL);
+        TEST_ASSERT(r.client_marker_note &&
+                    strstr(r.client_marker_note, spelled[i].name) != NULL);
+        TEST_ASSERT(r.client_marker_note &&
+                    strstr(r.client_marker_note, "role tool") != NULL);
+        free(r.client_marker_note);
+        r.client_marker_note = NULL;
+        chat_msgs_free(&one);
+    }
 
     chat_msgs clean = {0};
     chat_msg_push_text(&clean, "user", "plain question, no markup", NULL);
