@@ -8381,9 +8381,15 @@ static bool parse_generated_message_for_response_for_syntax(server_model_syntax 
          * returned content="" while reasoning_content held 3k-46k characters of
          * finished work, with "thinking not closed, ignoring incomplete ...
          * tool calls in reasoning" as the only diagnostic.  Re-emit that text
-         * as content; reasoning_content is kept for diagnostics. */
+         * as content; reasoning_content is kept for diagnostics.
+         *
+         * A turn that carries tool calls is excluded: its empty content is
+         * the normal shape of "closed reasoning, then the call", and copying
+         * the reasoning there duplicates it for the client and breaks the
+         * replay match with the sampled KV. */
         const char *finish_final = (finish_io && *finish_io) ? *finish_io : "stop";
         if (strcmp(finish_final, "length") != 0
+                && !(calls && calls->len > 0)
                 && content_out && *content_out && !**content_out
                 && reasoning_out && *reasoning_out && **reasoning_out) {
             free(*content_out);
@@ -24001,6 +24007,52 @@ static void test_unterminated_reasoning_recovered_on_qwen_syntax(void) {
     tool_calls_free(&calls);
 }
 
+static void test_tool_turn_empty_content_is_not_filled_with_reasoning(void) {
+    /* A tool turn whose thinking was closed and which says nothing visible
+     * before the call has an empty content on purpose.  The recovery above is
+     * for an unterminated think block only: copying the reasoning into
+     * content here shows it twice to the client, and the replayed history then
+     * no longer matches the sampled KV (every tool turn re-prefilled). */
+    static const struct {
+        server_model_syntax syntax;
+        const char *generated;
+    } cases[] = {
+        { SERVER_MODEL_SYNTAX_DEEPSEEK,
+          "Need the tool.</think>\n\n<｜DSML｜tool_calls>\n"
+          "<｜DSML｜invoke name=\"f\">\n"
+          "<｜DSML｜parameter name=\"k\" string=\"true\">v</｜DSML｜parameter>\n"
+          "</｜DSML｜invoke>\n</｜DSML｜tool_calls>" },
+        { SERVER_MODEL_SYNTAX_DEEPSEEK41,
+          "Need the tool.</think>\n\n" DS41_TOOL_CALLS_START "\n"
+          DS41_INVOKE_START " name=\"f\">\n"
+          DS41_PARAM_START " name=\"k\" string=\"true\">v" DS41_PARAM_END "\n"
+          DS41_INVOKE_END "\n" DS41_TOOL_CALLS_END },
+        { SERVER_MODEL_SYNTAX_GLM,
+          "Need the tool.</think><tool_call>f<arg_key>k</arg_key>"
+          "<arg_value>v</arg_value></tool_call>" },
+        { SERVER_MODEL_SYNTAX_QWEN,
+          "Need the tool.\n</think>\n\n<tool_call>\n<function=f>\n"
+          "<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *finish = "tool_calls";
+        char *content = NULL, *reasoning = NULL;
+        char err[128] = {0};
+        tool_calls calls = {0};
+        bool recovered = false;
+        TEST_ASSERT(parse_generated_message_for_response_for_syntax(
+            cases[i].syntax, cases[i].generated, true, true, true, &finish,
+            err, sizeof(err), &content, &reasoning, &calls, &recovered, NULL));
+        TEST_ASSERT(calls.len == 1);
+        TEST_ASSERT(content && !content[0]);                 /* not a copy of reasoning */
+        TEST_ASSERT(reasoning && strstr(reasoning, "Need the tool."));
+        TEST_ASSERT(!strcmp(finish, "tool_calls"));
+        free(content);
+        free(reasoning);
+        tool_calls_free(&calls);
+    }
+}
+
 static void test_closed_thinking_split_is_unchanged(void) {
     /* Regression guard: a properly closed think block still splits into
      * reasoning + content, and the content is not duplicated into reasoning. */
@@ -30504,6 +30556,7 @@ static void ds4_server_unit_tests_run(void) {
     test_unterminated_reasoning_stays_empty_on_length();
     test_unterminated_reasoning_recovered_on_qwen_syntax();
     test_closed_thinking_split_is_unchanged();
+    test_tool_turn_empty_content_is_not_filled_with_reasoning();
     test_qwen_sampled_tool_text_after_think_renders_exactly();
     test_qwen_parallel_tool_calls_parse_and_replay();
     test_qwen_plain_answer_keeps_trailing_whitespace();
