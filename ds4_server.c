@@ -16308,6 +16308,27 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         prompt_for_sync = &effective_prompt;
         break;
     case REUSE_MEMORY_REWIND: {
+        /* Like a live token stub, a rewind to a short common prefix leaves
+         * the whole rest of the prompt to prefill, and the disk path runs
+         * only on a full miss. After an interrupted generation the live
+         * session no longer matches the replayed history past the first
+         * turn, while a checkpoint of that history is on disk: ask the disk
+         * first and treat this as a live miss when it can restore materially
+         * more (the miss path persists the live session before loading). */
+        if (live_reuse_could_lose_to_disk(reuse.reuse_tokens,
+                                          j->req.prompt.len,
+                                          s->kv.opt.min_tokens)) {
+            const int disk = kv_cache_disk_best_tokens(s, slot, &j->req);
+            if (live_reuse_yields_to_disk(reuse.reuse_tokens, disk,
+                                          s->kv.opt.min_tokens)) {
+                server_log(DS4_LOG_KVCACHE,
+                           "ds4-server: live rewind to %d skipped; disk cache offers %d tokens",
+                           reuse.reuse_tokens, disk);
+                cached = 0;
+                cache_source = "none";
+                break;
+            }
+        }
         /* A rewind that throws away most of the live session is an eviction
          * in all but name, but the evict store runs only on a full miss, so
          * a short prompt that is a prefix of a long conversation (a retry
