@@ -13124,6 +13124,8 @@ static bool kv_read_header(FILE *fp, kv_entry *e, uint32_t *text_bytes) {
 
 
 
+static int kv_cache_tool_map_load_cb(void *ud, FILE *fp, const void *wanted);
+
 static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs *msgs) {
     if (!s || s->disable_exact_dsml_tool_replay || !s->kv.enabled || !msgs) return;
     stop_list wanted = {0};
@@ -13162,7 +13164,9 @@ static void kv_cache_restore_tool_memory_for_messages(server *s, const chat_msgs
             skip <= (uint64_t)INT64_MAX &&
             fseeko(fp, (off_t)skip, SEEK_CUR) == 0)
         {
-            kv_tool_map_load_from_pos(s, fp, &wanted);
+            /* Same loader as the checkpoint trailer hook: it steps over the
+             * tokenizer-fingerprint section that precedes the tool map. */
+            kv_cache_tool_map_load_cb(s, fp, &wanted);
         }
         fclose(fp);
     }
@@ -28140,7 +28144,7 @@ static void test_kv_tool_map_filters_by_dsml_text(void) {
     pthread_mutex_destroy(&dst.tool_mu);
 }
 
-static void test_kv_tool_map_restores_before_prompt_render(void) {
+static void kv_tool_map_restore_case(bool production_trailer) {
     char tmpl[] = "/tmp/ds4-kv-tool-map-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
     TEST_ASSERT(dir != NULL);
@@ -28166,14 +28170,19 @@ static void test_kv_tool_map_restores_before_prompt_render(void) {
     TEST_ASSERT(fp != NULL);
     if (fp) {
         uint8_t h[KV_CACHE_FIXED_HEADER];
-        kv_fill_header(h, 2, KV_REASON_CONTINUED, KV_EXT_TOOL_MAP, 512, 0, 32768, 100, 100, 0);
+        kv_fill_header(h, 2, KV_REASON_CONTINUED, production_trailer ? (KV_EXT_TOOL_MAP | KV_EXT_TOKFP) : KV_EXT_TOOL_MAP,
+                       512, 0, 32768, 100, 100, 0);
         uint8_t text_len[4];
         le_put32(text_len, (uint32_t)strlen(text));
         TEST_ASSERT(fwrite(h, 1, sizeof(h), fp) == sizeof(h));
         TEST_ASSERT(fwrite(text_len, 1, sizeof(text_len), fp) == sizeof(text_len));
         TEST_ASSERT(fwrite(text, 1, strlen(text), fp) == strlen(text));
         uint64_t ignored = 0;
-        TEST_ASSERT(kv_tool_map_write(&src, fp, dsml, &ignored));
+        /* The production writer puts the tokenizer-fingerprint section ahead of
+         * the tool map; the bare map is the older layout. */
+        TEST_ASSERT(production_trailer
+                        ? kv_cache_tool_map_write_cb(&src, fp, dsml, &ignored)
+                        : kv_tool_map_write(&src, fp, dsml, &ignored));
         TEST_ASSERT(fclose(fp) == 0);
     }
 
@@ -28213,6 +28222,17 @@ static void test_kv_tool_map_restores_before_prompt_render(void) {
     unlink(path);
     free(path);
     rmdir(dir);
+}
+
+static void test_kv_tool_map_restores_before_prompt_render(void) {
+    kv_tool_map_restore_case(false);
+}
+
+/* Same restore from a file written by the real trailer writer: the section
+ * order is tokenizer fingerprint, then tool map. Without skipping the first
+ * one the restore found no ids and a restart lost every sampled tool span. */
+static void test_kv_tool_map_restores_behind_tokenizer_fingerprint(void) {
+    kv_tool_map_restore_case(true);
 }
 
 /* Trailer eligibility must cover every supported tool syntax. */
@@ -30664,6 +30684,7 @@ static void ds4_server_unit_tests_run(void) {
     test_tool_memory_max_ids_prunes_oldest();
     test_kv_tool_map_filters_by_dsml_text();
     test_kv_tool_map_restores_before_prompt_render();
+    test_kv_tool_map_restores_behind_tokenizer_fingerprint();
     test_rax_prefix_walk_for_tool_map();
     test_kv_tool_map_measures_qwen_tool_call_text();
     test_kv_tool_map_whitespace_variants();
