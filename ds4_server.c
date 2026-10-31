@@ -15553,8 +15553,8 @@ static void remember_thinking_checkpoint(server *s, server_slot *slot,
  * and most clients never send reasoning_content back, so the echoed turn is
  * "<think></think>{content}{raw DSML}" while the live KV holds the sampled
  * reasoning.  Remember the client-visible bytes as the key for the sampled
- * frontier.  Decoding stops right after the tool-calls end marker, so the key
- * ends there too and the next suffix supplies the end-of-turn boundary. */
+ * frontier.  Decoding stops right after the tool-calls end marker and the end
+ * token is then committed to the live KV, so the key ends with that token. */
 static char *build_dsml_tool_turn_visible_text(const request *r,
                                                const char *finish,
                                                bool inside_thinking,
@@ -15590,6 +15590,12 @@ static char *build_dsml_tool_turn_visible_text(const request *r,
     }
     append_tool_calls_text_for_syntax(&visible, r->model_syntax, calls,
                                       &r->tool_orders);
+    /* The sampled turn is closed with the end token in the live KV (see
+     * generate_job_inner()), and the next request renders it before the new
+     * turn, so the key must end with it too or the suffix would add a second
+     * one. Only called with a committed boundary, like the Qwen key. */
+    if (live_kv_renders_end_token(r->model_syntax))
+        buf_puts(&visible, "<｜end▁of▁sentence｜>");
     return buf_take(&visible);
 }
 
@@ -15615,6 +15621,10 @@ static bool live_tail_matches_visible_tool_turn(server *s, server_slot *slot,
     }
     append_tool_calls_text_for_syntax(&tail, r->model_syntax, calls,
                                       &r->tool_orders);
+    /* The live frontier ends with the committed end token (see the key). */
+    if (r->model_syntax != SERVER_MODEL_SYNTAX_QWEN &&
+        live_kv_renders_end_token(r->model_syntax))
+        buf_puts(&tail, "<｜end▁of▁sentence｜>");
     size_t live_len = 0;
     char *live = render_tokens_text(s->engine, ds4_session_tokens(slot->session),
                                     &live_len);
@@ -29455,13 +29465,19 @@ static void test_dsml_tool_visible_checkpoint_boundary(void) {
             TEST_ASSERT(build_tool_turn_visible_text(
                 &r, "tool_calls", false, assistant.content, &assistant.calls) == NULL);
             r.api = API_OPENAI;
-            /* the key ends at the sampled tool block: no end-of-turn token */
+            /* the key ends at the sampled tool block, closed by the end-of-turn
+             * token the live KV holds (GLM renders none) */
             TEST_ASSERT(visible && strstr(visible, "<think></think>") != NULL);
-            TEST_ASSERT(visible && strstr(visible, "end▁of▁sentence") == NULL);
+            static const char eos[] = "<｜end▁of▁sentence｜>";
+            const size_t eos_len = syntax == SERVER_MODEL_SYNTAX_GLM ? 0 : strlen(eos);
+            TEST_ASSERT(visible && (strstr(visible, "end▁of▁sentence") != NULL) ==
+                                       (eos_len != 0));
             const size_t raw_len = strlen(assistant.calls.raw_tool_text);
-            TEST_ASSERT(visible && strlen(visible) >= raw_len &&
-                        !strcmp(visible + strlen(visible) - raw_len,
-                                assistant.calls.raw_tool_text));
+            TEST_ASSERT(visible && strlen(visible) >= raw_len + eos_len &&
+                        !strncmp(visible + strlen(visible) - eos_len - raw_len,
+                                 assistant.calls.raw_tool_text, raw_len) &&
+                        !strcmp(visible + strlen(visible) - eos_len,
+                                eos_len ? eos : ""));
 
             chat_msgs_push(&msgs, assistant);
             chat_msg tool = {0};
