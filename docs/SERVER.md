@@ -207,10 +207,19 @@ Use `--trace /tmp/ds4-trace.txt` to record prompt rendering, cache decisions,
 generated text, and tool-parser events. Traces can contain sensitive content.
 With tracing on, a request whose client text carries model control tokens gets
 a `--- client control tokens ---` section naming each token and where it first
-appeared: those spellings become real control tokens when the rendered prompt is
-tokenized, so a client replaying its own transcript can hand the model structure
-it never sampled. ds4 records this instead of rewriting it — escaping client text
-would break parity with every reference template and invalidate KV checkpoints.
+appeared. The DeepSeek V4, DeepSeek V4.1, GLM and Qwen renderers record which
+rendered bytes they inserted themselves (role markers, think tags, tool-call
+delimiters), and the tokenizer turns only those into control tokens. A control
+token spelled inside a message, a system prompt or a tool result is encoded as
+ordinary text, so a client replaying its own transcript cannot hand the model
+structure it never sampled. ds4 masks this at tokenization instead of rewriting
+the text — escaping client text would break parity with every reference
+template and invalidate KV checkpoints.
+
+A prompt, or a live session, that contains such a spelling is ambiguous: its
+rendered bytes no longer map one-to-one to its tokens. Byte-prefix cache reuse is
+refused for it and the token-based reuse paths are used instead; ordinary
+conversations are unaffected.
 
 Cache formats are implementation details. The current header and extension
 definitions are in [ds4_kvstore.h](../ds4_kvstore.h) and

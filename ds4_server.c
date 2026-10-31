@@ -5228,15 +5228,14 @@ static bool server_tracing(server *s);
 
 /* --trace only: report model control tokens that arrive inside client text.
  *
- * DeepSeek41 (antirez/ds4#1284) now masks these at tokenize time: the marker
- * spelling stays in the trace below for visibility, but it is BPE-encoded as
- * ordinary text, not promoted. GLM and Qwen still escape every engine in that
- * lineage, and ds4's rendered-chat tokenizer promotes any marker spelling in
- * the rendered text into a real control token there, so a client that
- * replays a transcript can hand the model structure it never sampled.
- * Rewriting those bytes would break parity with every reference template and
- * invalidate KV checkpoints, so those renderers leave them alone and the
- * trace records what happened instead. */
+ * Every renderer (DeepSeek V4, DeepSeek V4.1, GLM, Qwen) tracks which bytes it
+ * inserted itself, and the tokenizer promotes only those to control tokens, so
+ * a marker spelling in client text is BPE-encoded as ordinary text. The
+ * spelling stays in the trace below for visibility: it is how a client
+ * replaying a transcript would otherwise have handed the model structure it
+ * never sampled. Rewriting those bytes would break parity with every
+ * reference template and invalidate KV checkpoints, so they are left alone
+ * and the trace records that they were seen. */
 static void note_client_control_tokens(request *r, const chat_msgs *msgs) {
     static const struct {
         const char *name;
@@ -5299,7 +5298,7 @@ static void note_client_control_tokens(request *r, const chat_msgs *msgs) {
     }
     char *found = buf_take(&out);
     buf note = {0};
-    buf_puts(&note, "promoted to control tokens at tokenize time: ");
+    buf_puts(&note, "spelled in client text, tokenized as ordinary text: ");
     buf_puts(&note, found);
     char tail[96];
     snprintf(tail, sizeof(tail), " (first seen in role %s)", first_role ? first_role : "?");
