@@ -910,11 +910,14 @@ typedef struct {
     int cap;
 } chat_msgs;
 
+/* Per-request image cap; session and TP image state is sized dynamically. */
+#define SERVER_MAX_IMAGES 256
+
 /* Normalized image markers retain their positions so literal text cannot
  * impersonate an image. Fingerprints are still checked against live KV. */
 typedef struct {
     size_t count;
-    size_t offsets[16];
+    size_t offsets[SERVER_MAX_IMAGES];
 } visible_image_key;
 
 static void tool_memory_attach_to_messages(server *s, chat_msgs *msgs,
@@ -11661,7 +11664,7 @@ typedef struct {
 static char *visible_prompt_key(const request *req, const char *text,
                                  visible_image_key *images) {
     memset(images, 0, sizeof(*images));
-    if (!req || !text || req->image_count > 16 ||
+    if (!req || !text || req->image_count > SERVER_MAX_IMAGES ||
         (req->image_count && !req->image_markers)) return NULL;
     char *key = xstrdup(text);
     const char *cursor = text;
@@ -11756,7 +11759,7 @@ struct server_slot {
      * length alone -- the vision fingerprint-prefix gate earlier in
      * slot_probe_reuse_locked() already proved it is the same image, so
      * only its byte length is needed to keep both text cursors aligned. */
-    size_t live_text_image_len[16];
+    size_t live_text_image_len[SERVER_MAX_IMAGES];
     size_t live_text_image_count;
     /* A prompt with an untrusted control-token spelling produced this
      * session. Its rendered text cannot be compared byte-wise with a
@@ -12118,6 +12121,7 @@ struct server {
     int decode_pending;
     int active_generations;
     int mixed_prefill_quantum;
+    int idle_prefill_quantum;   /* V4.1: the engine's prefill cap, wide chunks while nothing generates */
     int last_prefill_slot;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -13794,10 +13798,10 @@ static bool build_live_prompt_suffix(server *s, server_slot *slot,
                                       const unsigned char *suffix_trusted,
                                       ds4_tokens *out) {
     const ds4_tokens *live = ds4_session_tokens(slot->session);
-    if (!live || !suffix || req->image_count > 16) return false;
+    if (!live || !suffix || req->image_count > SERVER_MAX_IMAGES) return false;
     if (ds4_text_has_untrusted_special(s->engine, suffix, suffix_trusted))
         slot->session_ambiguous = true;
-    ds4_vision_span spans[16];
+    ds4_vision_span spans[SERVER_MAX_IMAGES];
     size_t old_count = req->image_count;
     for (size_t i = 0; i < req->image_count; i++) {
         if (!req->image_markers) return false;
@@ -14269,7 +14273,7 @@ static void slot_refresh_live_text(server *s, server_slot *slot) {
      * may not), so this checks their actual rendered text rather than
      * assuming a fixed convention from the engine type. */
     size_t nimg = ds4_session_checkpoint_image_count(slot->session);
-    if (nimg > 16) nimg = 16;
+    if (nimg > SERVER_MAX_IMAGES) nimg = SERVER_MAX_IMAGES;
     static const char VSTART[] = "<|vision_start|>", VEND[] = "<|vision_end|>";
     for (size_t i = 0; i < nimg; i++) {
         uint32_t token_start = 0, token_count = 0;
@@ -14970,7 +14974,8 @@ static void server_prefill_leave(server *s) {
 
 static int server_prefill_quantum_for(const server *s,
                                       bool generation_active) {
-    int quantum = generation_active ? s->mixed_prefill_quantum : 2048;
+    int quantum = generation_active ? s->mixed_prefill_quantum :
+        s->idle_prefill_quantum > 2048 ? s->idle_prefill_quantum : 2048;
     if (generation_active && quantum < 1024 && s->engine &&
         ds4_engine_is_glm53(s->engine)) {
         quantum = 1024;
@@ -18378,7 +18383,7 @@ typedef struct {
  * path, and without it routed every image through a describe-it-elsewhere
  * lane), so a server started with --vision has to say so. */
 static void append_model_json_values(buf *b, const char *id, const char *name,
-                                     int ctx, int default_tokens, bool vision) {
+                                     int ctx, int default_tokens, bool has_vision) {
     const int max_completion = default_tokens < ctx ? default_tokens : ctx;
     buf_printf(b,
         "{\"id\":");
@@ -18393,7 +18398,6 @@ static void append_model_json_values(buf *b, const char *id, const char *name,
         ","
         "\"context_length\":%d,"
         "\"architecture\":{"
-            "\"modality\":\"%s\","
             "\"input_modalities\":[\"text\"%s],"
             "\"output_modalities\":[\"text\"]},"
         "\"top_provider\":{"
@@ -18414,8 +18418,7 @@ static void append_model_json_values(buf *b, const char *id, const char *name,
             "\"stream\","
             "\"reasoning_effort\"]}",
         ctx,
-        vision ? "text+image->text" : "text->text",
-        vision ? ",\"image\"" : "",
+        has_vision ? ",\"image\"" : "",
         ctx,
         max_completion);
 }
@@ -19284,6 +19287,10 @@ int main(int argc, char **argv) {
 
     server s = {0};
     s.engine = engine;
+    if (ds4_engine_is_deepseek41(engine))
+        s.idle_prefill_quantum = (int)ds4_context_memory_estimate_with_prefill_mode(
+            cfg.engine.backend, cfg.ctx_size, ds4_engine_prefill_chunk(engine),
+            cfg.engine.ssd_streaming).prefill_cap;
     s.tp_leader = tp_leader;
     s.max_images = cfg.max_images;
     if (cfg.vision_max_tokens) ds4_engine_set_vision_max_tokens(engine, cfg.vision_max_tokens);
@@ -26953,7 +26960,6 @@ static void test_model_metadata_clamps_completion_to_context(void) {
     TEST_ASSERT(strstr(b.ptr, "\"max_completion_tokens\":32768") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"ignore_eos\"") != NULL);
     TEST_ASSERT(strstr(b.ptr, "\"input_modalities\":[\"text\",\"image\"]") != NULL);
-    TEST_ASSERT(strstr(b.ptr, "text+image->text") != NULL);
     buf_free(&b);
 
     append_model_json_values(&b, "deepseek-v4-pro", "DeepSeek V4 Pro",
@@ -26989,6 +26995,23 @@ static void test_glm_tool_turn_checkpoint_eligible(void) {
     r.prompt_text = "<|assistant|>\nclosed";
     TEST_ASSERT(!glm_tool_turn_checkpoint_eligible(&r, "tool_calls", false, "<tool_call>x</tool_call>"));
     TEST_ASSERT(!glm_tool_turn_checkpoint_eligible(NULL, "tool_calls", false, "<tool_call>x</tool_call>"));
+}
+
+static void test_model_metadata_reports_modalities(void) {
+    for (int vision = 0; vision <= 1; vision++) {
+        buf b = {0};
+        append_model_json_values(&b, "model", "Model", 32768, 4096, vision);
+        const char *json = b.ptr;
+        TEST_ASSERT(json_skip_value(&json));
+        TEST_ASSERT(*json == '\0');
+        TEST_ASSERT(strstr(b.ptr, "\"architecture\":{") != NULL);
+        TEST_ASSERT(strstr(b.ptr, vision ?
+            "\"input_modalities\":[\"text\",\"image\"]" :
+            "\"input_modalities\":[\"text\"]") != NULL);
+        TEST_ASSERT(strstr(b.ptr, "\"output_modalities\":[\"text\"]") != NULL);
+        if (!vision) TEST_ASSERT(strstr(b.ptr, "\"image\"") == NULL);
+        buf_free(&b);
+    }
 }
 
 static void test_live_prefix_rewind_target(void) {
@@ -30738,6 +30761,7 @@ static void ds4_server_unit_tests_run(void) {
     test_json_int_handles_non_finite_values();
     test_tool_history_validation_handles_large_replays();
     test_model_metadata_clamps_completion_to_context();
+    test_model_metadata_reports_modalities();
     test_live_prefix_rewind_target();
     test_glm_tool_turn_checkpoint_eligible();
     test_client_socket_nonblocking_flag();
