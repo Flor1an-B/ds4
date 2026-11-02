@@ -41560,19 +41560,14 @@ static uint32_t ds41_raw_log_rows(uint32_t ctx) {
  * 4 bits a value plus an fp16 scale per 16 -- a row is 320 B instead of 2048,
  * exactly the same values, which is 5.0 -> 0.8 GiB per session at 1M context.
  * fp16 rows (1024 B) are also exact and read by an older kernel path.
- * DS4_V41_COMP=packed|f16|f32 picks the format; packed is the default. */
+ * Only f32 is live since the merge of antirez/ds4 #1073: its decode path
+ * (ds41_rope_store, gather, attention) writes and reads f32 rows directly, so
+ * the packed and fp16 stores would corrupt a decode that follows a prefill.
+ * The converters below stay for reading session payloads written in those
+ * formats; DS4_V41_COMP=packed|f16 is ignored until the decode path is ported. */
 enum { DS41_COMP_F32 = 0, DS41_COMP_F16 = 1, DS41_COMP_PACKED = 2 };
 static uint32_t ds41_comp_format(void) {
-    static int v = -1;
-    if (v < 0) {
-        const char *env = getenv("DS4_V41_COMP");
-        v = DS41_COMP_PACKED;
-        if (getenv("DS4_V41_COMP_F32")) v = DS41_COMP_F32;
-        if (env && !strcmp(env, "f32")) v = DS41_COMP_F32;
-        else if (env && !strcmp(env, "f16")) v = DS41_COMP_F16;
-        else if (env && !strcmp(env, "packed")) v = DS41_COMP_PACKED;
-    }
-    return (uint32_t)v;
+    return DS41_COMP_F32;
 }
 static uint32_t ds41_comp_row_bytes(uint32_t format) {
     return format == DS41_COMP_PACKED ? DS4_V41_PACKED_ROW_BYTES :
