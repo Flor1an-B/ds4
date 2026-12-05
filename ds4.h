@@ -690,6 +690,11 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos);
  * Otherwise the checkpoint becomes invalid: sync the retained prefix before eval.
  * Callers retaining images must use sync_multimodal for that rebuild. */
 void ds4_session_rewind(ds4_session *s, int pos);
+/* True when ds4_session_rewind(s, pos) would reset a Qwen4 session's recurrent
+ * state, so the next eval replays every kept token: as costly as a cold
+ * prefill of `pos` tokens.  False when a verify snapshot sits exactly at `pos`,
+ * for other engines, and for no-op targets.  Read-only. */
+bool ds4_session_rewind_replays_prefix(const ds4_session *s, int pos);
 /* The largest position at or below `pos` this session can actually be rewound
  * to without rebuilding, or -1 when nothing is reachable.  Read-only; the
  * server's reuse probe uses it to name a target ds4_session_rewind() honours.

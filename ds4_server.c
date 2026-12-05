@@ -14085,7 +14085,12 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
     const int rewind_to = live_prefix_rewind_target(
         ds41_rewind || glm_truncate_here || qwen4_rewind, ds41_rewind ? 2 : 1,
         live_pos, req->prompt.len, common == req->prompt.len ? common : 0);
-    if (rewind_to >= 0 && token_image_prefix) {
+    /* A Qwen4 rewind without a verify snapshot at the target replays every kept
+     * token on the next eval (ds4_session_rewind_replays_prefix()): it reuses
+     * nothing, so leave the request to the disk cache, whose continued
+     * checkpoints resume much closer to the divergence. */
+    if (rewind_to >= 0 && token_image_prefix &&
+        !(qwen4_rewind && ds4_session_rewind_replays_prefix(slot->session, rewind_to))) {
         pr.kind = REUSE_MEMORY_REWIND;
         pr.reuse_tokens = rewind_to;
         return pr;
@@ -14194,7 +14199,8 @@ static slot_reuse slot_probe_reuse_locked(server *s, server_slot *slot,
         common < req->prompt.len) {
         const int diverged_to = live_prefix_rewind_target(true, 2, live_pos,
                                                           req->prompt.len, common);
-        if (diverged_to >= 0) {
+        if (diverged_to >= 0 &&
+            !ds4_session_rewind_replays_prefix(slot->session, diverged_to)) {
             pr.kind = REUSE_MEMORY_REWIND;
             pr.reuse_tokens = diverged_to;
             return pr;

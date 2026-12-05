@@ -91684,6 +91684,28 @@ static void ds41_session_drop_images_from(ds4_session *s, int pos) {
 }
 #endif
 
+/* Mirrors the Qwen4 branch of ds4_session_rewind() below without touching any
+ * state: only a verify snapshot at exactly `pos` keeps the recurrent state;
+ * any other target resets it and the next eval replays the kept transcript. */
+bool ds4_session_rewind_replays_prefix(const ds4_session *s, int pos) {
+#if !defined(DS4_NO_GPU) && defined(DS4_HAS_QWEN4_GPU)
+    if (!s || pos < 0 || pos >= s->checkpoint.len) return false;
+    if (!s->checkpoint_valid || !ds4_session_is_qwen4(s)) return false;
+    const ds4_qwen4_gpu_graph *g = &s->qwen4_graph;
+    if (s->qwen4_verify_logits &&
+        ((g->snap_valid && g->snap_pos == (uint32_t)pos) ||
+         (g->snap2_valid && g->snap2_pos == (uint32_t)pos) ||
+         (g->snap0_valid && g->snap0_pos == (uint32_t)pos))) {
+        return false;
+    }
+    return true;
+#else
+    (void)s;
+    (void)pos;
+    return false;
+#endif
+}
+
 void ds4_session_rewind(ds4_session *s, int pos) {
     if (!s) return;
     if (pos < 0) pos = 0;
