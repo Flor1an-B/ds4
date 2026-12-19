@@ -11473,8 +11473,8 @@ static void kv_cache_slot_restore_suppressed(server_slot *slot,
 }
 
 static void kv_cache_discard_failed_disk_entry(server *s, server_slot *slot,
-                                                const char *path) {
-    if (!s || !slot || !path) return;
+                                                const char *path, int sync_rc) {
+    if (!s || !slot || !path || sync_rc == DS4_SESSION_SYNC_INTERRUPTED) return;
     pthread_mutex_lock(&s->kv_mu);
     if (unlink(path) == 0) {
         server_log(DS4_LOG_KVCACHE,
@@ -13835,8 +13835,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             ds4_session_set_display_progress(slot->session, NULL, NULL);
             kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                              cold_store_len);
-            if (prefix_rc != DS4_SESSION_SYNC_INTERRUPTED)
-                kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+            kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path, prefix_rc);
             free(disk_cache_path);
             if (job_cancelled(j)) {
                 request_live_state_clear(s, slot);
@@ -13870,8 +13869,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_session_set_display_progress(slot->session, NULL, NULL);
         kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                          cold_store_len);
-        if (prompt_sync_rc != DS4_SESSION_SYNC_INTERRUPTED)
-            kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+        kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path, prompt_sync_rc);
         free(disk_cache_path);
         if (job_cancelled(j)) {
             request_live_state_clear(s, slot);
@@ -21853,6 +21851,42 @@ static void test_kv_text_stub_file(const char *dir, const char *text,
     test_kv_text_stub_file_model(dir, text, 0, reason, tokens, payload_bytes);
 }
 
+static void test_kv_cache_interrupted_prefill_keeps_disk_prefix(void) {
+    char tmpl[] = "/tmp/ds4-kv-interrupted.XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    TEST_ASSERT(dir != NULL);
+    if (!dir) return;
+
+    server s = {0};
+    pthread_mutex_init(&s.kv_mu, NULL);
+    pthread_mutex_init(&s.inference_mu, NULL);
+    s.kv.enabled = true;
+    s.kv.dir = xstrdup(dir);
+    s.kv.opt = kv_cache_default_options();
+    test_kv_text_stub_file(dir, "saved prefix", KV_REASON_CONTINUED, 1024, 0);
+    const char *prompt = "saved prefix and more input";
+    int idx = kv_cache_find_text_prefix(&s.kv, prompt, 2, 32768);
+    TEST_ASSERT(idx >= 0);
+    if (idx >= 0) {
+        char *path = xstrdup(s.kv.entry[idx].path);
+        server_slot slot = {0};
+        const int tokens[] = {1, 2};
+        slot.session = ds4_session_new_test_checkpoint(tokens, 2);
+        kv_cache_discard_failed_disk_entry(&s, &slot, path, DS4_SESSION_SYNC_INTERRUPTED);
+        TEST_ASSERT(kv_cache_find_text_prefix(&s.kv, prompt, 2, 32768) >= 0);
+        kv_cache_discard_failed_disk_entry(&s, &slot, path, 1);
+        TEST_ASSERT(kv_cache_find_text_prefix(&s.kv, prompt, 2, 32768) < 0);
+        TEST_ASSERT(!ds4_session_checkpoint_valid(slot.session));
+        ds4_session_free_test_checkpoint(slot.session);
+        unlink(path);
+        free(path);
+    }
+    kv_cache_close(&s.kv);
+    pthread_mutex_destroy(&s.inference_mu);
+    pthread_mutex_destroy(&s.kv_mu);
+    rmdir(dir);
+}
+
 static void test_kv_cache_lookup_uses_longest_text_prefix(void) {
     char tmpl[] = "/tmp/ds4-kv-text-prefix-test.XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -23243,6 +23277,7 @@ static void ds4_server_unit_tests_run(void) {
     test_kv_cache_cold_store_suppresses_duplicate_continued_boundary();
     test_kv_cache_file_size_must_fit_budget();
     test_sha1_bytes_hex_matches_known_vector();
+    test_kv_cache_interrupted_prefill_keeps_disk_prefix();
     test_kv_cache_lookup_uses_longest_text_prefix();
     test_kv_cache_lookup_rejects_wrong_model();
     test_kv_cache_lookup_rejects_stale_payload_abi();
